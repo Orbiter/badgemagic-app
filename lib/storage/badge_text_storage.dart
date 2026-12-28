@@ -8,7 +8,7 @@ import 'package:badgemagic/others/file_storage.dart';
 /// A utility class to store and retrieve the original text of badges
 class BadgeTextStorage {
   static const originalTextKey = 'originalText';
-  static Future<void> _pending = Future.value();
+  static Future<void>? _pending;
 
   /// Save the original text for a badge
   static Future<void> saveOriginalText(
@@ -27,8 +27,8 @@ class BadgeTextStorage {
     if (badgeFilename == null) return '';
 
     try {
-      final textStorage = await _getTextStorage();
-      return textStorage[badgeFilename] ?? '';
+      final text = (await _getTextStorage())[badgeFilename];
+      return text is String ? text : '';
     } catch (e) {
       logger.e('Error getting original text: $e');
       return '';
@@ -50,7 +50,7 @@ class BadgeTextStorage {
     return _update((texts) => texts.remove(badgeFilename) != null);
   }
 
-  static Future<Map<String, String>> _getTextStorage() async {
+  static Future<Map<String, Object?>> _getTextStorage() async {
     final file =
         File(await FileStorage.filePath(FileStorage.badgeTextFilename));
     if (!await file.exists()) return {};
@@ -58,15 +58,17 @@ class BadgeTextStorage {
     // A read error must not turn the next save into an empty replacement.
     final content = await file.readAsString();
     if (content.isEmpty) return {};
-    return Map<String, String>.from(jsonDecode(content) as Map);
+    // Validate only the requested value and preserve unrelated entries on save.
+    return jsonDecode(content) as Map<String, Object?>;
   }
 
   // All badges share one file. Serialize the entire read-modify-write operation.
-  static Future<void> _update(bool Function(Map<String, String>) change) async {
+  static Future<void> _update(
+      bool Function(Map<String, Object?>) change) async {
     final previous = _pending;
     final done = Completer<void>();
     _pending = done.future;
-    await previous;
+    if (previous != null) await previous;
     try {
       final texts = await _getTextStorage();
       if (change(texts)) {
@@ -75,6 +77,7 @@ class BadgeTextStorage {
             overwrite: true);
       }
     } finally {
+      if (_pending == done.future) _pending = null;
       done.complete();
     }
   }

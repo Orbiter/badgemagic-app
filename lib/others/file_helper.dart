@@ -6,6 +6,7 @@ import 'package:badgemagic/models/data.dart';
 import 'package:badgemagic/storage/badge_text_storage.dart';
 import 'package:badgemagic/others/byte_array_utils.dart';
 import 'package:badgemagic/others/clipart_image_processor.dart';
+import 'package:badgemagic/others/data_to_bytearray_converter.dart';
 import 'package:badgemagic/others/file_storage.dart';
 import 'package:badgemagic/others/image_utils.dart';
 import 'package:badgemagic/others/toast_utils.dart';
@@ -108,17 +109,21 @@ class FileHelper {
     await generateClipartCache();
     await getBadgeDataFiles();
     final directory = await getApplicationDocumentsDirectory();
-    final List<FileSystemEntity> files = directory.listSync();
-
-    files.sort((a, b) {
-      if (a is File && b is File) {
-        return b.lastModifiedSync().compareTo(a.lastModifiedSync());
+    // Legacy text stores positional IDs. Append symbols restored from badges
+    // after the existing library, just as we do when first importing them.
+    final modified = <String, DateTime>{};
+    final restored = <String>[];
+    for (final name in imageCacheProvider.clipartsCache.keys) {
+      if (name.startsWith(FileStorage.badgeClipartPrefix)) {
+        restored.add(name);
+      } else {
+        modified[name] = File('${directory.path}/$name').lastModifiedSync();
       }
-      return 0;
-    });
-
-    for (final file in files.whereType<File>()) {
-      final name = file.uri.pathSegments.last;
+    }
+    final local = modified.keys.toList()
+      ..sort((a, b) => modified[b]!.compareTo(modified[a]!));
+    restored.sort();
+    for (final name in local.followedBy(restored)) {
       final image = imageCacheProvider.clipartsCache[name];
       if (image != null) await _addImageDataToCache(image, name);
     }
@@ -185,6 +190,9 @@ class FileHelper {
 
   static void _validateBadge(Map<String, dynamic> json) {
     final data = Data.fromJson(json);
+    if (data.messages.length > DataToByteArrayConverter.maxMessages) {
+      throw const FormatException('Too many badge messages');
+    }
     for (final message in data.messages) {
       final hex = message.text.join();
       if (hex.length.isOdd || !isValidHex(hex)) {
@@ -212,11 +220,16 @@ class FileHelper {
   Future<String> editableBadgeText(
       String? filename, Map<String, dynamic> badge) async {
     final text = await BadgeTextStorage.getOriginalText(filename, badge: badge);
+    // Only the local sidecar can refer directly to personal library IDs.
+    if (badge[BadgeTextStorage.originalTextKey] != text ||
+        !text.contains('<<')) {
+      return text;
+    }
     final embedded = _embeddedCliparts(badge);
-    if (embedded.isEmpty) return text;
     final local = <String, int>{
-      for (final key in imageCacheProvider.imageCache.keys.whereType<List>())
-        jsonEncode(imageCacheProvider.clipartPixels(key)): key[1],
+      if (embedded.isNotEmpty)
+        for (final key in imageCacheProvider.imageCache.keys.whereType<List>())
+          jsonEncode(imageCacheProvider.clipartPixels(key)): key[1],
     };
     final replacements = <String, String>{};
     for (final entry in embedded.entries) {
@@ -231,7 +244,15 @@ class FileHelper {
       replacements[entry.key] = InlineImageProvider.placeholderFor(index);
     }
     return text.replaceAllMapped(InlineImageProvider.placeholderPattern,
-        (match) => replacements[match[0]] ?? match[0]!);
+        (match) {
+      final token = match[0]!;
+      final resolved = replacements[token];
+      if (resolved != null) return resolved;
+      // Only built-ins have integer keys. An unknown ID must never bind to
+      // unrelated local pixels when this badge is edited and shared again.
+      final index = int.tryParse(match[1]!);
+      return imageCacheProvider.imageCache.containsKey(index) ? token : '?';
+    });
   }
 
   Future<void> saveBadgeData(Data data, String filename, bool invert,
@@ -240,8 +261,6 @@ class FileHelper {
       throw const FormatException('Invalid badge name');
     }
     final jsonData = data.toJson();
-    _validateBadge(jsonData);
-    jsonData['messages'][0]['invert'] = invert;
     if (originalText != null && originalText.trim().isNotEmpty) {
       jsonData[BadgeTextStorage.originalTextKey] = originalText;
       final cliparts = _usedCliparts(originalText);
@@ -253,11 +272,21 @@ class FileHelper {
     if (overwrite) {
       previous = await File(await FileStorage.filePath(target)).readAsString();
       // A matching filename could also belong to clipart or unrelated JSON.
-      Data.fromJson(jsonDecode(previous));
+      final existing = jsonDecode(previous) as Map<String, dynamic>;
+      final oldBadge = Data.fromJson(existing);
+      // The editor only loads the first slot. Preserve the other slots,
+      // including fields outside the Message model.
+      if (data.messages.length == 1 && oldBadge.messages.length > 1) {
+        final messages = existing['messages'] as List;
+        messages[0] = jsonData['messages'][0];
+        jsonData['messages'] = messages;
+      }
     } else if (await FileStorage.matchingBadgeName(filename) != null) {
       throw FileSystemException('Badge already exists', target);
     }
 
+    _validateBadge(jsonData);
+    jsonData['messages'][0]['invert'] = invert;
     final file = await FileStorage.write(target, jsonEncode(jsonData),
         overwrite: overwrite);
     if (originalText != null) {
@@ -373,6 +402,9 @@ class FileHelper {
       File file = File(filePath);
       if (await file.exists()) {
         await file.delete();
+        if (!imageCacheProvider.clipartsCache.containsKey(filename)) {
+          await BadgeTextStorage.deleteOriginalText(filename);
+        }
         logger.i('File deleted: $filePath');
       } else {
         logger.i('File not found: $filePath');
@@ -497,7 +529,10 @@ class FileHelper {
         .toSet();
     String candidate = baseName;
     int counter = 1;
-    while (names.contains(candidate.toLowerCase())) {
+    // Older versions could leave a text entry behind after deleting a badge.
+    while (names.contains(candidate.toLowerCase()) ||
+        (await BadgeTextStorage.getOriginalText('$candidate.json'))
+            .isNotEmpty) {
       candidate = '$baseName (${counter++})';
     }
     final cliparts = _embeddedCliparts(badge);
@@ -516,7 +551,7 @@ class FileHelper {
       for (final pixels in cliparts.values) {
         final content = jsonEncode(pixels);
         if (!known.add(content)) continue;
-        final filename = FileStorage.generateUniqueFilename();
+        final filename = FileStorage.generateUniqueFilename(fromBadge: true);
         created.add(await FileStorage.write(filename, content));
         await _addImageDataToCache(pixels, filename);
       }

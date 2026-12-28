@@ -293,6 +293,78 @@ void main() {
       });
     });
 
+    test('importing clipart keeps legacy symbols in place after restart',
+        () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        final images = helper.imageCacheProvider;
+        final original = File('${dir.path}/data_original.json');
+        await original.writeAsString('[[1,0,1]]');
+        await original.setLastModified(DateTime(2020));
+        images.imageCache = {0: null};
+        await helper.loadImageCacheFromFiles();
+        const text = 'A<<01>>';
+        final expected =
+            await SavedBadgeProvider().converters.messageTohex(text, false);
+        final old = File('${dir.path}/Old.json');
+        final data = jsonDecode(badge);
+        data['messages'][0]['text'] = expected;
+        final content = jsonEncode(data);
+        await old.writeAsString(content);
+        await BadgeTextStorage.saveOriginalText('Old.json', text);
+
+        final incoming = jsonDecode(badge)
+          ..['originalText'] = '<<01>>'
+          ..['customCliparts'] = {
+            '<<01>>': [
+              [1, 1, 1]
+            ]
+          };
+        expect(await helper.importBadgeFromJson(incoming), isTrue);
+        images.imageCache = {0: null};
+        await helper.loadImageCacheFromFiles();
+        final (editable, _, _) =
+            await BadgeLoaderHelper.loadBadgeDataAndText('Old.json');
+        expect(
+            await SavedBadgeProvider().converters.messageTohex(editable, false),
+            expected);
+        expect(await old.readAsString(), content);
+        expect(await original.readAsString(), '[[1,0,1]]');
+        expect(images.clipartsCache, hasLength(2));
+      });
+    });
+
+    test('missing imported symbols never pick up personal clipart', () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        final images = helper.imageCacheProvider;
+        images.imageCache[0] = null;
+        images.vectors = ['assets/vectors/clip_apple.svg'];
+        await helper.saveImageWithName([
+          [true, false, true]
+        ], 'Personal');
+        final incoming = jsonDecode(badge)..['originalText'] = 'A<<01>><<00>>';
+        expect(
+            await helper
+                .importBadgeFromJson({'name': 'Copy', 'badge': incoming}),
+            isTrue);
+        final (text, _, _) =
+            await BadgeLoaderHelper.loadBadgeDataAndText('Copy.json');
+        expect(text, 'A?<<00>>');
+        expect(await helper.readFromFile('Copy.json'), incoming);
+        expect(await save('Copy', text, overwrite: true), isTrue);
+        final updated = await helper.readFromFile('Copy.json');
+        expect(updated.containsKey('customCliparts'), isFalse);
+        incoming['customCliparts'] = {
+          '<<02>>': [
+            [1]
+          ]
+        };
+        incoming['originalText'] = '<<02>><<01>>';
+        expect(await helper.editableBadgeText(null, incoming), '<<02>>?');
+      });
+    });
+
     test('a deleted symbol stays editable without recreating the library file',
         () async {
       await withTempDir((dir) async {
@@ -345,6 +417,23 @@ void main() {
       });
     });
 
+    test('one invalid original text does not block unrelated reads and writes',
+        () async {
+      await withTempDir((dir) async {
+        final file = File('${dir.path}/badge_original_texts.json');
+        const content = '{"Good.json":"Good","Old.json":null,"Extra.json":42}';
+        await file.writeAsString(content);
+        expect(await BadgeTextStorage.getOriginalText('Good.json'), 'Good');
+        expect(await BadgeTextStorage.getOriginalText('Old.json'), isEmpty);
+        expect(await file.readAsString(), content);
+        expect(await save('New', 'Hi'), isTrue);
+        expect(jsonDecode(await file.readAsString()), {
+          ...jsonDecode(content) as Map,
+          'New.json': 'Hi',
+        });
+      });
+    });
+
     test('damaged original-text storage leaves previous files and cache intact',
         () async {
       await withTempDir((dir) async {
@@ -386,6 +475,58 @@ void main() {
         expect(gif.containsKey('originalText'), isFalse);
         expect(gif['messages'][0]['mode'], '0x05');
         expect(gif['messages'][0]['text'], isNotEmpty);
+      });
+    });
+
+    test('a reused filename cannot lend old text to an imported badge',
+        () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        expect(await save('Demo', 'Previous'), isTrue);
+        await helper.deleteFile('Demo.json');
+        expect(
+            await helper.importBadgeFromJson({
+              'name': 'Demo',
+              'badge': jsonDecode(badge),
+            }),
+            isTrue);
+        final (text, _, _) =
+            await BadgeLoaderHelper.loadBadgeDataAndText('Demo.json');
+        expect(text, isNot('Previous'));
+
+        // A deletion before the update may already have left orphaned text.
+        await BadgeTextStorage.saveOriginalText('Old.json', 'Unrelated');
+        await helper.importBadgeFile(File('${dir.path}/Demo.json'), 'Old.json');
+        expect(await helper.readFromFile('Old (1).json'), jsonDecode(badge));
+        expect(await BadgeTextStorage.getOriginalText('Old.json'), 'Unrelated');
+      });
+    });
+
+    test('imports respect eight slots and editing preserves the other seven',
+        () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        final messages = List.generate(
+            8,
+            (i) => <String, dynamic>{
+                  'mode': '0x00',
+                  'speed': '0x10',
+                  'invert': true,
+                  'text': ['0$i'],
+                });
+        final data = {
+          'name': 'Multi',
+          'badge': {'messages': messages}
+        };
+        messages.add(messages.first);
+        expect(await helper.importBadgeFromJson(data), isFalse);
+        expect(dir.listSync(), isEmpty);
+        messages.removeLast();
+        expect(await helper.importBadgeFromJson(data), isTrue);
+        expect(await save('Multi', 'Hi', overwrite: true), isTrue);
+        final edited = await helper.readFromFile('Multi.json');
+        expect(edited['messages'][0]['text'], isNot(messages.first['text']));
+        expect(edited['messages'].skip(1), messages.skip(1));
       });
     });
 

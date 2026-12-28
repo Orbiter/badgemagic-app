@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 class FileStorage {
   static const Uuid _uuid = Uuid();
   static const badgeTextFilename = 'badge_original_texts.json';
+  static const badgeClipartPrefix = 'data_badge-';
 
   static final _unsafeCharacters = RegExp(r'[/\\\x00-\x1f]');
 
@@ -70,9 +71,10 @@ class FileStorage {
     }
   }
 
-  static String generateUniqueFilename() {
+  static String generateUniqueFilename({bool fromBadge = false}) {
     final String uniqueId = _uuid.v4();
     final String timestamp = DateTime.now().millisecondsSinceEpoch.toString();
-    return 'data_${timestamp}_$uniqueId.json';
+    final prefix = fromBadge ? badgeClipartPrefix : 'data_';
+    return '$prefix${timestamp}_$uniqueId.json';
   }
 }
