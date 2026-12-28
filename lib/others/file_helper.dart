@@ -23,13 +23,20 @@ class FileHelper {
   ImageUtils imageUtils = ImageUtils();
 
   void addToCache(Uint8List imageData, String filename) {
+    // Inline messages refer to the index in this key, so keep it on edits.
+    final existing = imageCacheProvider.clipartKey(filename);
+    if (existing != null) {
+      imageCacheProvider.imageCache[existing] = imageData;
+      imageCacheProvider.notify();
+      return;
+    }
     int key;
     if (imageCacheProvider.availableKeys.isNotEmpty) {
       key = imageCacheProvider.availableKeys.first;
       imageCacheProvider.availableKeys.remove(key);
     } else {
       key = imageCacheProvider.imageCache.length;
-      while (imageCacheProvider.imageCache.containsKey(key)) {
+      while (imageCacheProvider.imageKeyForIndex(key) != null) {
         key++;
       }
     }
@@ -70,11 +77,9 @@ class FileHelper {
   }
 
   Future<void> _addImageDataToCache(
-      List<List<dynamic>> imageData, String filename) async {
-    List<List<int>> intImageData =
-        imageData.map((list) => list.cast<int>()).toList();
-    Uint8List imageBytes =
-        await imageUtils.convert2DListToUint8List(intImageData);
+      List<List<int>> imageData, String filename) async {
+    final imageBytes = await imageUtils.convert2DListToUint8List(imageData);
+    imageCacheProvider.clipartsCache[filename] = imageData;
     addToCache(imageBytes, filename);
   }
 
@@ -88,6 +93,7 @@ class FileHelper {
 
     if (_parseClipart(await readFromFile(filename)) == null) return false;
     await FileStorage.write(filename, jsonEncode(trimmed), overwrite: true);
+    await _addImageDataToCache(trimmed, filename);
     return true;
   }
 
@@ -228,11 +234,11 @@ class FileHelper {
       logger.i('Adding new badge to cache: $cacheKey');
       cache.add(MapEntry(cacheKey, jsonData));
     }
+    imageCacheProvider.notify();
   }
 
-  Future<void> getBadgeDataFiles() async {
-    imageCacheProvider.savedBadgeCache = await readBadgeFiles();
-  }
+  Future<void> getBadgeDataFiles() =>
+      imageCacheProvider.reloadSavedBadgeCache();
 
   static Future<List<MapEntry<String, Map<String, dynamic>>>>
       readBadgeFiles() async {
