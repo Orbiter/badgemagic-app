@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:badgemagic/others/file_helper.dart';
 import 'package:badgemagic/storage/badge_loader_helper.dart';
 import 'package:badgemagic/storage/badge_text_storage.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -35,6 +36,70 @@ void main() {
     if (!GetIt.I.isRegistered<InlineImageProvider>()) {
       GetIt.I.registerSingleton<InlineImageProvider>(InlineImageProvider());
     }
+  });
+
+  group('Saved file identification', () {
+    const badge = '{"messages":[{"text":["00"],"mode":"0","speed":"1"}]}';
+
+    test('badge lists use JSON content even for names containing data_',
+        () async {
+      await withTempDir((dir) async {
+        const names = ['Hello.json', 'sensor_data_1.json', 'data_logger.json'];
+        for (final name in names) {
+          await File('${dir.path}/$name').writeAsString(badge);
+        }
+        await File('${dir.path}/badge_original_texts.json')
+            .writeAsString('{"Hello.json":"Hello"}');
+        await File('${dir.path}/other.json')
+            .writeAsString('{"messages":"bad"}');
+        await File('${dir.path}/data_heart.json').writeAsString('[[1]]');
+
+        final helper = FileHelper();
+        final provider = helper.imageCacheProvider;
+        await helper.getBadgeDataFiles();
+        expect(
+            provider.savedBadgeCache.map((e) => e.key), unorderedEquals(names));
+        await provider.reloadSavedBadgeCache();
+        expect(
+            provider.savedBadgeCache.map((e) => e.key), unorderedEquals(names));
+      });
+    });
+
+    test('startup skips damaged files and loads clipart without changing files',
+        () async {
+      await withTempDir((dir) async {
+        const files = {
+          'data_heart_123.json': '[[0,1],[1,0]]',
+          'star.json': '[[1,1]]',
+          'data_broken.json': '{',
+          'data_empty.json': '[]',
+          'data_ragged.json': '[[1,0],[1]]',
+          'data_bad_pixel.json': '[[1,"x"]]',
+          'data_badge.json': badge,
+          'empty_badge.json': '{"messages":[]}',
+          'broken_badge.json': '{"messages":[null]}',
+          'badge_original_texts.json': '{"data_badge.json":"Hello"}',
+        };
+        for (final entry in files.entries) {
+          await File('${dir.path}/${entry.key}').writeAsString(entry.value);
+        }
+
+        final helper = FileHelper();
+        await helper.loadImageCacheFromFiles();
+        final provider = helper.imageCacheProvider;
+        expect(provider.savedBadgeCache.single.key, 'data_badge.json');
+        const cliparts = ['data_heart_123.json', 'star.json'];
+        expect(provider.clipartsCache.keys, unorderedEquals(cliparts));
+        expect(
+            provider.imageCache.keys.whereType<List>().map((key) => key.first),
+            unorderedEquals(cliparts));
+        expect(dir.listSync().length, files.length);
+        for (final entry in files.entries) {
+          expect(await File('${dir.path}/${entry.key}').readAsString(),
+              entry.value);
+        }
+      });
+    });
   });
 
   group('BadgeLoaderHelper', () {
