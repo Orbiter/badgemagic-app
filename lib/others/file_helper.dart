@@ -18,6 +18,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 class FileHelper {
+  static const _customCliparts = 'customCliparts';
+
   final InlineImageProvider imageCacheProvider =
       GetIt.instance<InlineImageProvider>();
   ImageUtils imageUtils = ImageUtils();
@@ -30,6 +32,10 @@ class FileHelper {
       imageCacheProvider.notify();
       return;
     }
+    _cacheInlineImage(imageData, filename);
+  }
+
+  int _cacheInlineImage(Uint8List imageData, Object source) {
     int key;
     if (imageCacheProvider.availableKeys.isNotEmpty) {
       key = imageCacheProvider.availableKeys.first;
@@ -41,8 +47,9 @@ class FileHelper {
       }
     }
 
-    imageCacheProvider.imageCache[[filename, key]] = imageData;
+    imageCacheProvider.imageCache[[source, key]] = imageData;
     imageCacheProvider.notify();
+    return key;
   }
 
   static List<List<int>>? _parseClipart(dynamic data) {
@@ -186,6 +193,47 @@ class FileHelper {
     }
   }
 
+  Map<String, List<List<int>>> _usedCliparts(String text) {
+    final used = <String, List<List<int>>>{};
+    for (final match
+        in InlineImageProvider.placeholderPattern.allMatches(text)) {
+      final index = int.tryParse(match[1]!);
+      if (index == null) continue;
+      final key = imageCacheProvider.imageKeyForIndex(index);
+      if (key is! List) continue; // Built-in symbols already ship with the app.
+      final pixels = imageCacheProvider.clipartPixels(key);
+      if (pixels != null) used[match[0]!] = pixels;
+    }
+    return used;
+  }
+
+  // IDs depend on cache order. Resolve the saved pixels on each edit without
+  // changing the portable badge or rewriting any files.
+  Future<String> editableBadgeText(
+      String? filename, Map<String, dynamic> badge) async {
+    final text = await BadgeTextStorage.getOriginalText(filename, badge: badge);
+    final embedded = _embeddedCliparts(badge);
+    if (embedded.isEmpty) return text;
+    final local = <String, int>{
+      for (final key in imageCacheProvider.imageCache.keys.whereType<List>())
+        jsonEncode(imageCacheProvider.clipartPixels(key)): key[1],
+    };
+    final replacements = <String, String>{};
+    for (final entry in embedded.entries) {
+      final content = jsonEncode(entry.value);
+      var index = local[content];
+      if (index == null) {
+        // Editing a badge must not recreate or overwrite a library file.
+        final bytes = await imageUtils.convert2DListToUint8List(entry.value);
+        index = _cacheInlineImage(bytes, entry.value);
+        local[content] = index;
+      }
+      replacements[entry.key] = InlineImageProvider.placeholderFor(index);
+    }
+    return text.replaceAllMapped(InlineImageProvider.placeholderPattern,
+        (match) => replacements[match[0]] ?? match[0]!);
+  }
+
   Future<void> saveBadgeData(Data data, String filename, bool invert,
       {bool overwrite = false, String? originalText}) async {
     if (!FileStorage.isValidBadgeName(filename)) {
@@ -194,6 +242,11 @@ class FileHelper {
     final jsonData = data.toJson();
     _validateBadge(jsonData);
     jsonData['messages'][0]['invert'] = invert;
+    if (originalText != null && originalText.trim().isNotEmpty) {
+      jsonData[BadgeTextStorage.originalTextKey] = originalText;
+      final cliparts = _usedCliparts(originalText);
+      if (cliparts.isNotEmpty) jsonData[_customCliparts] = cliparts;
+    }
 
     final target = '$filename.json';
     String? previous;
@@ -411,6 +464,29 @@ class FileHelper {
     }
   }
 
+  static Map<String, List<List<int>>> _embeddedCliparts(
+      Map<String, dynamic> badge) {
+    final embedded = badge[_customCliparts];
+    final text = badge[BadgeTextStorage.originalTextKey];
+    if (embedded == null) return {};
+    if (embedded is! Map || text is! String) {
+      throw const FormatException('Invalid badge clipart');
+    }
+    final used = <String, List<List<int>>>{};
+    for (final match
+        in InlineImageProvider.placeholderPattern.allMatches(text)) {
+      final token = match[0]!;
+      if (used.containsKey(token) || !embedded.containsKey(token)) continue;
+      final pixels = _parseClipart(embedded[token]);
+      if (pixels == null ||
+          pixels.expand((row) => row).any((p) => p != 0 && p != 1)) {
+        throw const FormatException('Invalid badge clipart');
+      }
+      used[token] = pixels;
+    }
+    return used;
+  }
+
   Future<void> _importBadge(String baseName, Map<String, dynamic> badge) async {
     if (!FileStorage.isValidBadgeName(baseName)) {
       throw const FormatException('Invalid badge name');
@@ -424,7 +500,34 @@ class FileHelper {
     while (names.contains(candidate.toLowerCase())) {
       candidate = '$baseName (${counter++})';
     }
-    await FileStorage.write('$candidate.json', jsonEncode(badge));
+    final cliparts = _embeddedCliparts(badge);
+    if (cliparts.isEmpty) {
+      await FileStorage.write('$candidate.json', jsonEncode(badge));
+      return;
+    }
+    if (!imageCacheProvider.isCacheInitialized &&
+        imageCacheProvider.clipartsCache.isEmpty) {
+      await loadImageCacheFromFiles();
+    }
+    final known =
+        imageCacheProvider.clipartsCache.values.map(jsonEncode).toSet();
+    final created = <File>[];
+    try {
+      for (final pixels in cliparts.values) {
+        final content = jsonEncode(pixels);
+        if (!known.add(content)) continue;
+        final filename = FileStorage.generateUniqueFilename();
+        created.add(await FileStorage.write(filename, content));
+        await _addImageDataToCache(pixels, filename);
+      }
+      await FileStorage.write('$candidate.json', jsonEncode(badge));
+    } catch (_) {
+      for (final file in created) {
+        imageCacheProvider.removeFromCache(file.uri.pathSegments.last);
+        await file.delete();
+      }
+      rethrow;
+    }
   }
 
   Future<void> importBadgeFile(File file, String filename) async {

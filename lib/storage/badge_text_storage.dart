@@ -7,6 +7,7 @@ import 'package:badgemagic/others/file_storage.dart';
 
 /// A utility class to store and retrieve the original text of badges
 class BadgeTextStorage {
+  static const originalTextKey = 'originalText';
   static Future<void> _pending = Future.value();
 
   /// Save the original text for a badge
@@ -18,8 +19,13 @@ class BadgeTextStorage {
     });
   }
 
-  /// Get the original text for a badge
-  static Future<String> getOriginalText(String badgeFilename) async {
+  /// Prefer text that travels with the badge, then check the legacy local file.
+  static Future<String> getOriginalText(String? badgeFilename,
+      {Map<String, dynamic>? badge}) async {
+    final embedded = badge?[originalTextKey];
+    if (embedded is String && embedded.trim().isNotEmpty) return embedded;
+    if (badgeFilename == null) return '';
+
     try {
       final textStorage = await _getTextStorage();
       return textStorage[badgeFilename] ?? '';

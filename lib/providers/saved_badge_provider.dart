@@ -2,7 +2,6 @@ import 'package:badgemagic/models/data.dart';
 import 'package:badgemagic/models/messages.dart';
 import 'package:badgemagic/models/mode.dart';
 import 'package:badgemagic/models/speed.dart';
-import 'package:badgemagic/storage/badge_text_storage.dart';
 import 'package:badgemagic/others/byte_array_utils.dart';
 import 'package:badgemagic/others/converters.dart';
 import 'package:badgemagic/others/file_helper.dart';
@@ -58,14 +57,13 @@ class SavedBadgeProvider extends ChangeNotifier {
 
     String badgeText = "";
     try {
-      if (savedBadgeFilename != null) {
-        badgeText = await BadgeTextStorage.getOriginalText(savedBadgeFilename);
-        if (badgeText.isEmpty) {
-          badgeText =
-              savedBadgeFilename.substring(0, savedBadgeFilename.length - 5);
-          if (badgeText.contains(":") && badgeText.contains("-")) {
-            badgeText = "Hello";
-          }
+      badgeText =
+          await fileHelper.editableBadgeText(savedBadgeFilename, savedData);
+      if (badgeText.isEmpty && savedBadgeFilename != null) {
+        badgeText =
+            savedBadgeFilename.substring(0, savedBadgeFilename.length - 5);
+        if (badgeText.contains(":") && badgeText.contains("-")) {
+          badgeText = "Hello";
         }
       }
     } catch (e) {
