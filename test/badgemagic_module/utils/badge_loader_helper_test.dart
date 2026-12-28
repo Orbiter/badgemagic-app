@@ -1,6 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:badgemagic/others/file_helper.dart';
+import 'package:badgemagic/others/file_storage.dart';
+import 'package:badgemagic/providers/font_provider.dart';
+import 'package:badgemagic/providers/saved_badge_provider.dart';
 import 'package:badgemagic/storage/badge_loader_helper.dart';
 import 'package:badgemagic/storage/badge_text_storage.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -98,6 +102,166 @@ void main() {
           expect(await File('${dir.path}/${entry.key}').readAsString(),
               entry.value);
         }
+      });
+    });
+  });
+
+  group('Saving and importing badges', () {
+    const badge =
+        '{"messages":[{"text":["aa"],"mode":"0x00","speed":"0x10","invert":true}]}';
+
+    setUpAll(() {
+      GetIt.I.registerSingleton<FontProvider>(FontProvider());
+    });
+
+    Future<bool> save(String name, String message, {bool overwrite = false}) {
+      return SavedBadgeProvider().saveBadgeData(
+          name, message, false, false, false, 1, 0,
+          overwrite: overwrite);
+    }
+
+    test('invalid names and failed writes leave no badge or original text',
+        () async {
+      await withTempDir((dir) async {
+        for (final name in [
+          '',
+          '   ',
+          '.',
+          '..',
+          '27/12 talk',
+          r'a\b',
+          'badge_original_texts'
+        ]) {
+          expect(await save(name, 'Hi'), isFalse, reason: name);
+        }
+        expect(dir.listSync(), isEmpty);
+        final target = await Directory('${dir.path}/Busy.json').create();
+        expect(await save('Busy', 'Hi'), isFalse);
+        expect(dir.listSync().single.path, target.path);
+      });
+    });
+
+    test('only an explicit overwrite replaces a badge and its original text',
+        () async {
+      await withTempDir((dir) async {
+        expect(await save('Demo', 'Hi'), isTrue);
+        final file = File('${dir.path}/Demo.json');
+        final previous = await file.readAsString();
+        expect(await save('demo', 'Bye'), isFalse);
+        await expectLater(FileStorage.write('Demo.json', 'replacement'),
+            throwsA(isA<FileSystemException>()));
+        expect(await file.readAsString(), previous);
+        expect(await BadgeTextStorage.getOriginalText('Demo.json'), 'Hi');
+        expect(await save('Demo', 'Bye', overwrite: true), isTrue);
+        expect(await file.readAsString(), isNot(previous));
+        expect(await BadgeTextStorage.getOriginalText('Demo.json'), 'Bye');
+        expect(await FileHelper().renameBadge('Demo.json', 'New'), isTrue);
+        expect(await BadgeTextStorage.getOriginalText('New.json'), 'Bye');
+        expect(dir.listSync(), hasLength(2));
+      });
+    });
+
+    test('overlapping saves keep both original texts', () async {
+      await withTempDir((dir) async {
+        expect(await Future.wait([save('One', 'Hi'), save('Two', 'Bye')]),
+            [true, true]);
+        expect(await BadgeTextStorage.getOriginalText('One.json'), 'Hi');
+        expect(await BadgeTextStorage.getOriginalText('Two.json'), 'Bye');
+      });
+    });
+
+    test('damaged original-text storage leaves previous files and cache intact',
+        () async {
+      await withTempDir((dir) async {
+        final file = File('${dir.path}/Demo.json');
+        await file.writeAsString(badge);
+        final texts = File('${dir.path}/badge_original_texts.json');
+        await texts.writeAsString('{');
+        final helper = FileHelper();
+        await helper.getBadgeDataFiles();
+        expect(await save('Demo', 'Hi', overwrite: true), isFalse);
+        expect(await save('New', 'Hi'), isFalse);
+        expect(await helper.renameBadge('Demo.json', 'New'), isFalse);
+        expect(await file.readAsString(), badge);
+        expect(await texts.readAsString(), '{');
+        expect(dir.listSync(), hasLength(2));
+        expect(helper.imageCacheProvider.savedBadgeCache.single.value,
+            jsonDecode(badge));
+      });
+    });
+
+    test('JSON and GIF imports keep the original and choose the next suffix',
+        () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        final original = File('${dir.path}/Demo.json');
+        await original.writeAsString(badge);
+        await BadgeTextStorage.saveOriginalText('Demo.json', 'Hi');
+        final source = File('${dir.path}/source');
+        final incoming = badge.replaceFirst('aa', 'ff');
+        await source.writeAsString(incoming);
+        await helper.importBadgeFile(source, 'Demo.JSON');
+        await helper.importBadgeFile(File('assets/gifs/ghost.gif'), 'Demo.GIF');
+        expect(await original.readAsString(), badge);
+        expect(await BadgeTextStorage.getOriginalText('Demo.json'), 'Hi');
+        expect(
+            jsonDecode(await File('${dir.path}/Demo (1).json').readAsString()),
+            jsonDecode(incoming));
+        final gif = await helper.readFromFile('Demo (2).json');
+        expect(gif['messages'][0]['mode'], '0x05');
+        expect(gif['messages'][0]['text'], isNotEmpty);
+      });
+    });
+
+    test('invalid imports and badge overwrites cannot replace clipart',
+        () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        final file = File('${dir.path}/Demo.json');
+        await file.writeAsString('[[1]]');
+        expect(await save('Demo', 'Hi', overwrite: true), isFalse);
+        final invalid = jsonDecode(badge.replaceFirst('aa', 'zz'));
+        expect(await helper.importBadgeFromJson(invalid), isFalse);
+        await expectLater(
+            helper.importBadgeFile(file, 'Demo.json'), throwsFormatException);
+        expect(await file.readAsString(), '[[1]]');
+        expect(dir.listSync(), hasLength(1));
+      });
+    });
+
+    test('QR import preserves fields and avoids case-insensitive collisions',
+        () async {
+      await withTempDir((dir) async {
+        final original = File('${dir.path}/Demo.json');
+        await original.writeAsString('original');
+        final helper = FileHelper();
+        final result = await helper.importBadgeFromJson({
+          'name': ' demo ',
+          'badge': jsonDecode(badge),
+        });
+        expect(result, isTrue);
+        expect(await original.readAsString(), 'original');
+        final copy = File('${dir.path}/demo (1).json');
+        expect(jsonDecode(await copy.readAsString()), jsonDecode(badge));
+      });
+    });
+
+    test('rename and QR import reject unsafe and reserved names', () async {
+      await withTempDir((dir) async {
+        final helper = FileHelper();
+        final original = File('${dir.path}/Demo.json');
+        await original.writeAsString(badge);
+        for (final name in ['27/12 talk', r'a\b', 'Badge_Original_Texts']) {
+          expect(await helper.renameBadge('Demo.json', name), isFalse);
+          expect(
+              await helper.importBadgeFromJson({
+                'name': name,
+                'badge': jsonDecode(badge),
+              }),
+              isFalse);
+        }
+        expect(await original.readAsString(), badge);
+        expect(dir.listSync(), hasLength(1));
       });
     });
   });
